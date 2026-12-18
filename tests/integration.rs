@@ -346,7 +346,7 @@ async fn local_state_mode_tracks_and_clears_per_profile_presence() {
         .to_owned_message();
     assert_eq!(
         health.state,
-        EnumValue::from(HealthState::HEALTH_STATE_HEALTHY)
+        EnumValue::from(HealthState::HEALTH_STATE_DEGRADED)
     );
     assert_eq!(
         health.details.get("mode").map(String::as_str),

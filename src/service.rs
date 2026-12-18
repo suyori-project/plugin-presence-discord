@@ -103,9 +103,11 @@ impl PluginLifecycle for DiscordPresencePlugin {
         };
 
         let Some(url) = relay_url else {
-            return HealthReport::healthy("Discord presence active in local state store mode")
-                .with_detail("mode", "local")
-                .with_detail("active_profiles", active_profiles.to_string());
+            return HealthReport::degraded(
+                "no Discord presence relay configured; updates are held in process memory only",
+            )
+            .with_detail("mode", "local")
+            .with_detail("active_profiles", active_profiles.to_string());
         };
 
         match presence::probe_relay(http, &url, self.inner.config.relay_bearer_token.as_ref()).await
