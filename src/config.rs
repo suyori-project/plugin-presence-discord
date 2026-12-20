@@ -1,229 +1,226 @@
-//! Configuration loading for `suyori-plugin-presence-discord`.
+//! Explicit, one-profile configuration for Discord activity publishing.
 
-use std::env;
-use std::time::Duration;
+use std::{env, path::Path, time::Duration};
 
 use suyori_plugin_sdk::{SecretString, read_secret_file};
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
+use uuid::Uuid;
 
-/// Default Discord application identifier included in emitted activity payloads.
-pub const DEFAULT_APPLICATION_ID: &str = "suyori";
-/// Default Discord large image asset key.
+/// Default asset registered for the application.
 pub const DEFAULT_LARGE_IMAGE_KEY: &str = "suyori_logo";
-/// Default outbound HTTP relay timeout in milliseconds.
-pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
+/// Default end-to-end request deadline.
+pub const DEFAULT_TIMEOUT_MS: u64 = 3_000;
 
-/// Environment variable specifying an optional HTTP presence relay/bridge endpoint URL.
-pub const ENV_DISCORD_PRESENCE_RELAY_URL: &str = "DISCORD_PRESENCE_RELAY_URL";
-/// Environment variable pointing to an optional `file://` relay Bearer token secret.
-pub const ENV_DISCORD_PRESENCE_RELAY_TOKEN_FILE: &str = "DISCORD_PRESENCE_RELAY_TOKEN_FILE";
-/// Environment variable overriding the Discord application ID metadata field.
-pub const ENV_DISCORD_APPLICATION_ID: &str = "DISCORD_APPLICATION_ID";
-/// Environment variable overriding the large asset key.
-pub const ENV_DISCORD_LARGE_IMAGE_KEY: &str = "DISCORD_LARGE_IMAGE_KEY";
-/// Environment variable overriding the outbound relay HTTP timeout in milliseconds.
-pub const ENV_DISCORD_PRESENCE_TIMEOUT_MS: &str = "DISCORD_PRESENCE_TIMEOUT_MS";
-
-/// Errors raised while loading or validating [`DiscordPresenceConfig`].
+/// Invalid configuration. Diagnostics never echo paths, IDs, URLs or secret contents.
 #[derive(Debug, Error)]
-pub enum DiscordPresenceConfigError {
-    /// Configured relay URL is invalid or uses an unsupported scheme.
-    #[error("invalid URL for `{field}`: {reason}")]
-    InvalidUrl {
-        /// Configuration field name.
-        field: &'static str,
-        /// Safe diagnostic description.
-        reason: String,
-    },
+#[error("Discord presence configuration: {0}")]
+pub struct DiscordPresenceConfigError(pub(crate) &'static str);
 
-    /// Failed to read a secret file via `suyori_plugin_sdk::read_secret_file`.
-    #[error("secret load failure for `{field}`: {source}")]
-    SecretRead {
-        /// Configuration field name.
-        field: &'static str,
-        /// Underlying redacted SDK error.
-        #[source]
-        source: suyori_plugin_sdk::SdkError,
-    },
+use DiscordPresenceConfigError as Invalid;
 
-    /// Integer configuration field could not be parsed or was zero.
-    #[error("invalid integer for `{field}`: {reason}")]
-    InvalidInteger {
-        /// Configuration field name.
-        field: &'static str,
-        /// Parse or range failure description.
-        reason: String,
-    },
-
-    /// String configuration value is invalid.
-    #[error("invalid value for `{field}`: {reason}")]
-    InvalidValue {
-        /// Configuration field name.
-        field: &'static str,
-        /// Validation failure description.
-        reason: String,
-    },
-}
-
-/// Runtime configuration for `suyori-plugin-presence-discord`.
-#[derive(Debug, Clone)]
+/// Settings for a single user-approved Suyori profile and Discord destination.
+#[derive(Clone)]
 pub struct DiscordPresenceConfig {
-    /// Optional HTTP presence relay/bridge URL. When `None`, presence is stored locally per profile.
-    pub relay_url: Option<String>,
-    /// Optional Bearer token loaded strictly via `file://` for authenticating relay requests.
-    pub relay_bearer_token: Option<SecretString>,
-    /// Discord application identifier included in activity payloads.
+    /// Discord developer application ID (decimal Snowflake).
     pub application_id: String,
-    /// Asset key for the large activity image.
+    /// One Suyori profile UUID per mount.
+    pub profile_id: String,
+    /// Absolute Unix socket path. Never discovered automatically.
+    pub ipc_path: Option<String>,
+    /// Expected Discord account ID from the READY dispatch, required for IPC.
+    pub user_id: Option<String>,
+    /// Alternative operator-managed HTTP relay.
+    pub relay_url: Option<String>,
+    /// Asset key registered with the application.
     pub large_image_key: String,
-    /// Outbound HTTP timeout for relay calls.
+    /// Maximum duration of one operation, including queueing.
     pub request_timeout: Duration,
+    pub(crate) relay_bearer_token: Option<SecretString>,
 }
 
 impl Default for DiscordPresenceConfig {
     fn default() -> Self {
         Self {
+            application_id: String::new(),
+            profile_id: String::new(),
+            ipc_path: None,
+            user_id: None,
             relay_url: None,
             relay_bearer_token: None,
-            application_id: DEFAULT_APPLICATION_ID.to_owned(),
-            large_image_key: DEFAULT_LARGE_IMAGE_KEY.to_owned(),
+            large_image_key: DEFAULT_LARGE_IMAGE_KEY.into(),
             request_timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
         }
     }
 }
 
 impl DiscordPresenceConfig {
-    /// Configure an HTTP presence relay/bridge endpoint URL.
+    /// Set the Discord application ID.
+    pub fn with_application_id(mut self, id: impl Into<String>) -> Self {
+        self.application_id = id.into();
+        self
+    }
+
+    /// Restrict updates and clears to this canonical profile UUID.
+    pub fn with_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.profile_id = id.into();
+        self
+    }
+
+    /// Configure a Unix socket for the Discord desktop client.
+    pub fn with_ipc_path(mut self, path: impl Into<String>) -> Self {
+        self.ipc_path = Some(path.into());
+        self
+    }
+
+    /// Pin the Discord account allowed to receive the profile's activity.
+    pub fn with_user_id(mut self, id: impl Into<String>) -> Self {
+        self.user_id = Some(id.into());
+        self
+    }
+
+    /// Select the operator-managed HTTP relay instead of Discord IPC.
     pub fn with_relay_url(mut self, url: impl Into<String>) -> Self {
         self.relay_url = Some(url.into());
         self
     }
 
-    /// Load an optional Bearer token from a `file://` URI or local path.
+    /// Read the optional relay credential strictly from an absolute file URI.
     pub fn with_relay_bearer_token_file(
         mut self,
-        uri_or_path: &str,
+        uri: &str,
     ) -> Result<Self, DiscordPresenceConfigError> {
-        let token = read_secret_file(uri_or_path).map_err(|source| {
-            DiscordPresenceConfigError::SecretRead {
-                field: ENV_DISCORD_PRESENCE_RELAY_TOKEN_FILE,
-                source,
-            }
-        })?;
-        self.relay_bearer_token = Some(token);
+        validate_file_uri(uri)?;
+        self.relay_bearer_token =
+            Some(read_secret_file(uri).map_err(|_| Invalid("could not load relay credential"))?);
         Ok(self)
     }
 
-    /// Override the Discord application identifier included in emitted activities.
-    pub fn with_application_id(mut self, application_id: impl Into<String>) -> Self {
-        self.application_id = application_id.into();
-        self
-    }
-
-    /// Override the large image asset key.
+    /// Set the large image key.
     pub fn with_large_image_key(mut self, key: impl Into<String>) -> Self {
         self.large_image_key = key.into();
         self
     }
 
-    /// Override the outbound HTTP timeout for relay calls.
+    /// Override the operation deadline.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
-    /// Load configuration from process environment variables and `file://` secret paths.
+    /// Load standalone settings. Empty or ambiguous destinations fail validation.
     pub fn from_env() -> Result<Self, DiscordPresenceConfigError> {
-        let mut cfg = Self::default();
-
-        if let Some(url) = non_empty_env(ENV_DISCORD_PRESENCE_RELAY_URL) {
-            cfg.relay_url = Some(url);
+        let mut cfg = Self {
+            application_id: setting("DISCORD_APPLICATION_ID")?.unwrap_or_default(),
+            profile_id: setting("DISCORD_PROFILE_ID")?.unwrap_or_default(),
+            ipc_path: setting("DISCORD_IPC_PATH")?,
+            user_id: setting("DISCORD_USER_ID")?,
+            relay_url: setting("DISCORD_PRESENCE_RELAY_URL")?,
+            ..Self::default()
+        };
+        if let Some(value) = setting("DISCORD_LARGE_IMAGE_KEY")? {
+            cfg.large_image_key = value;
         }
-        if let Some(token_path) = non_empty_env(ENV_DISCORD_PRESENCE_RELAY_TOKEN_FILE) {
-            cfg = cfg.with_relay_bearer_token_file(&token_path)?;
+        if let Some(value) = setting("DISCORD_PRESENCE_TIMEOUT_MS")? {
+            cfg.request_timeout =
+                Duration::from_millis(value.parse().map_err(|_| Invalid("invalid timeout"))?);
         }
-        if let Some(app_id) = non_empty_env(ENV_DISCORD_APPLICATION_ID) {
-            cfg.application_id = app_id;
+        if let Some(uri) = setting("DISCORD_PRESENCE_RELAY_TOKEN_FILE")? {
+            cfg = cfg.with_relay_bearer_token_file(&uri)?;
         }
-        if let Some(img_key) = non_empty_env(ENV_DISCORD_LARGE_IMAGE_KEY) {
-            cfg.large_image_key = img_key;
-        }
-        if let Some(raw_timeout) = non_empty_env(ENV_DISCORD_PRESENCE_TIMEOUT_MS) {
-            let ms = raw_timeout.parse::<u64>().map_err(|err| {
-                DiscordPresenceConfigError::InvalidInteger {
-                    field: ENV_DISCORD_PRESENCE_TIMEOUT_MS,
-                    reason: err.to_string(),
-                }
-            })?;
-            if ms == 0 {
-                return Err(DiscordPresenceConfigError::InvalidInteger {
-                    field: ENV_DISCORD_PRESENCE_TIMEOUT_MS,
-                    reason: "must be greater than zero".into(),
-                });
-            }
-            cfg.request_timeout = Duration::from_millis(ms);
-        }
-
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Validate relay URL (if configured) and required metadata fields.
-    pub fn validate(&self) -> Result<Option<Url>, DiscordPresenceConfigError> {
-        if self.application_id.trim().is_empty() {
-            return Err(DiscordPresenceConfigError::InvalidValue {
-                field: ENV_DISCORD_APPLICATION_ID,
-                reason: "application_id must not be empty".into(),
-            });
+    /// Validate both identities, transport selection, asset key and timeout.
+    ///
+    /// A successful validation does not imply a connected Discord desktop client.
+    pub fn validate(&self) -> Result<(), DiscordPresenceConfigError> {
+        if !snowflake(&self.application_id) {
+            return Err(Invalid("application_id must be a decimal Snowflake"));
         }
-        if let Some(raw) = &self.relay_url {
-            let parsed = validate_http_url(raw, ENV_DISCORD_PRESENCE_RELAY_URL)?;
-            Ok(Some(parsed))
-        } else {
-            Ok(None)
+        if !Uuid::parse_str(&self.profile_id)
+            .is_ok_and(|id| !id.is_nil() && id.to_string() == self.profile_id)
+        {
+            return Err(Invalid("profile_id must be a canonical UUID"));
         }
-    }
-
-    /// Extract the egress host hint for the plugin manifest when relay mode is configured.
-    pub fn egress_host_hint(&self) -> Option<String> {
-        self.relay_url
-            .as_deref()
-            .and_then(|raw| Url::parse(raw).ok())
-            .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        if !(Duration::from_millis(1)..=Duration::from_secs(30)).contains(&self.request_timeout) {
+            return Err(Invalid("timeout must be between 1 and 30000 ms"));
+        }
+        if !(1..=128).contains(&self.large_image_key.len())
+            || !self
+                .large_image_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(Invalid("invalid large image asset key"));
+        }
+        match (&self.ipc_path, &self.user_id, &self.relay_url) {
+            (Some(path), Some(user_id), None) if self.relay_bearer_token.is_none() => {
+                if !cfg!(unix) {
+                    return Err(Invalid("Discord IPC requires a Unix socket"));
+                }
+                if !Path::new(path).is_absolute() || path.contains('\0') {
+                    return Err(Invalid("ipc_path must be an absolute Unix socket path"));
+                }
+                if !snowflake(user_id) {
+                    return Err(Invalid("user_id must be a decimal Snowflake"));
+                }
+            }
+            (None, None, Some(raw)) => {
+                relay_url(raw)?;
+            }
+            _ => {
+                return Err(Invalid(
+                    "set ipc_path with user_id or an exclusive relay_url",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-/// Validate that a URL uses `http` or `https` and includes a host.
-pub(crate) fn validate_http_url(
-    raw: &str,
-    field: &'static str,
-) -> Result<Url, DiscordPresenceConfigError> {
-    let parsed = Url::parse(raw).map_err(|err| DiscordPresenceConfigError::InvalidUrl {
-        field,
-        reason: err.to_string(),
-    })?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        other => {
-            return Err(DiscordPresenceConfigError::InvalidUrl {
-                field,
-                reason: format!("unsupported scheme `{other}`"),
-            });
-        }
+fn setting(key: &str) -> Result<Option<String>, Invalid> {
+    match env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(Invalid("configuration values must be UTF-8")),
     }
-    if parsed.host_str().is_none() {
-        return Err(DiscordPresenceConfigError::InvalidUrl {
-            field,
-            reason: "URL must contain a host".into(),
-        });
-    }
-    Ok(parsed)
 }
 
-fn non_empty_env(key: &str) -> Option<String> {
-    env::var(key)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+pub(crate) fn validate_file_uri(uri: &str) -> Result<(), Invalid> {
+    if uri
+        .strip_prefix("file://")
+        .is_some_and(|path| Path::new(path).is_absolute())
+    {
+        Ok(())
+    } else {
+        Err(Invalid("relay_token_file requires an absolute file URI"))
+    }
+}
+
+fn snowflake(value: &str) -> bool {
+    !value.starts_with('0')
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok()
+}
+
+pub(crate) fn relay_url(raw: &str) -> Result<Url, Invalid> {
+    let url = Url::parse(raw).map_err(|_| Invalid("invalid relay URL"))?;
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if !(url.scheme() == "https" || (loopback && url.scheme() == "http"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Invalid(
+            "use a credential-free HTTPS or loopback HTTP relay URL",
+        ));
+    }
+    Ok(url)
 }
