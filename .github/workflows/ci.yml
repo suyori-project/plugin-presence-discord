@@ -10,5 +10,20 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  container:
+    name: Container conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build the production image
+        run: docker build -t localhost/suyori-presence-discord:conformance .
+      - name: Check TCP, Unix socket activity and restart cleanup
+        run: timeout 240s python3 tests/container.py
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main
