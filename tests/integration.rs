@@ -240,7 +240,7 @@ fn episodic_and_movie_fields_stay_within_the_discord_schema() {
         subtitle: "Season finale".into(),
         episode: MessageField::some(EpisodeRef {
             season_number: Some(2),
-            episode_number: 10,
+            episode_number: Some(10),
             ..Default::default()
         }),
         media: MessageField::some(CanonicalRef {

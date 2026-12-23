@@ -153,12 +153,10 @@ fn timestamps(req: &UpdatePresenceRequest) -> DiscordTimestamps {
 fn format_activity_state(req: &UpdatePresenceRequest) -> String {
     let subtitle = req.subtitle.trim();
     let ep_tag = req.episode.as_option().and_then(|ep| {
-        if ep.episode_number == 0 {
-            return None;
-        }
+        let episode_number = ep.episode_number.filter(|&n| n != 0)?;
         match ep.season_number {
-            Some(season) => Some(format!("S{season:02}E{:02}", ep.episode_number)),
-            None => Some(format!("Episode {}", ep.episode_number)),
+            Some(season) => Some(format!("S{season:02}E{episode_number:02}")),
+            None => Some(format!("Episode {episode_number}")),
         }
     });
 
